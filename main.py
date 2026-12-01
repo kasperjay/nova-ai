@@ -44,6 +44,7 @@ except Exception as _e:
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
+import queue
 import re
 import threading
 import time
@@ -597,6 +598,8 @@ class JarvisLive:
         self.ui             = ui
         self._asst_name     = "JARVI    S"   # updated each session from config
         self.session              = None
+        self._text_commands = queue.Queue(maxsize=100)
+        self._session_ready = None
         self.audio_in_queue       = None
         self.out_queue            = None
         self._mic_task = None
@@ -1240,22 +1243,61 @@ class JarvisLive:
         return (url, key, f"{url}/auto-login?key={key}", manual,
                 getattr(self._dashboard, "_bind_error", "") or "")
 
+    def _submit_text_command(self, text: str, source: str = "desktop") -> bool:
+        """Deliberate input wakes Nova and remains queued across reconnects."""
+        text = str(text or "").strip()
+        if not text:
+            return False
+        try:
+            self._text_commands.put_nowait((source, text))
+        except queue.Full:
+            self.ui.write_log("ERR: Message queue is full. This message was not sent; please try again later.")
+            return False
+        self.wake(reason="remote message" if source == "web" else "typed message")
+        if source == "web":
+            self.ui.write_log(f"[Web]: {text}")
+        ready = self._session_ready
+        if self.session is None or ready is None or not ready.is_set():
+            self.ui.write_log("SYS: Message queued; connecting to the conversation.")
+        return True
+
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
-            return
-        # Respect wake-word sleep: a typed command must not be answered while
-        # asleep either (the sleep gate is not just for the mic). Wake first with
-        # "Hey Nova" or the WAKE NOW button.
-        if self._wake_enabled and not self._awake:
-            self.ui.write_log("SYS: I'm asleep — say 'Hey Nova' or 'Nova', or tap WAKE NOW first.")
-            return
-        asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
-            ),
-            self._loop
-        )
+        self._submit_text_command(text)
+
+    async def _process_text_commands(self):
+        """Lifetime dispatcher; a ready session receives each queued message once."""
+        while True:
+            if self._text_commands.empty():
+                await asyncio.sleep(.05)
+                continue
+            self.wake(reason="queued message")
+            ready = self._session_ready
+            session = self.session
+            if session is None or ready is None or not ready.is_set():
+                await asyncio.sleep(.1)
+                continue
+            try:
+                source, text = self._text_commands.get_nowait()
+            except queue.Empty:
+                continue
+            try:
+                await session.send_client_content(
+                    turns={"role": "user", "parts": [{"text": text}]},
+                    turn_complete=True,
+                )
+                self._last_user_speech = time.monotonic()
+                print(f"[Messages] Sent queued {source} message.")
+            except asyncio.CancelledError:
+                # Sending may have reached the server: never blindly replay a
+                # command whose delivery is ambiguous.
+                self.ui.write_log("ERR: Message delivery was interrupted. Check for a response before resending.")
+                raise
+            except Exception as exc:
+                print(f"[Messages] Delivery failed: {type(exc).__name__}")
+                self.ui.write_log("ERR: Message delivery could not be confirmed. Reconnecting; please resend if no response appears.")
+                self.request_reconnect(keep_context=True, reason="message delivery")
+            finally:
+                self._text_commands.task_done()
 
     def _tail_active(self) -> bool:
         """True while the speakers may still be finishing our last sentence."""
@@ -2596,34 +2638,9 @@ class JarvisLive:
 
     async def _process_dashboard_commands(self) -> None:
         while True:
-            try:
-                text = await asyncio.wait_for(
-                    self._dashboard._command_queue.get(), timeout=0.5
-                )
-                if not text:
-                    continue
-                # Wait up to 8s for session to become ready after a wake
-                for _ in range(80):
-                    if self.session:
-                        break
-                    await asyncio.sleep(0.1)
-                if self.session:
-                    # A remote command is deliberate control and the phone user
-                    # has no desktop WAKE button — so it wakes Nova if asleep.
-                    if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
-                    await self.session.send_client_content(
-                        turns={"role": "user", "parts": [{"text": text}]},
-                        turn_complete=True,
-                    )
-                    self.ui.write_log(f"[Web]: {text}")
-                else:
-                    print(f"[Dashboard] Dropped command (no session): {text}")
-            except asyncio.TimeoutError:
-                pass
-            except Exception as e:
-                print(f"[Dashboard] Command error: {e}")
-                await asyncio.sleep(0.5)
+            text = await self._dashboard._command_queue.get()
+            if text:
+                self._submit_text_command(text, source="web")
 
     # ── main loop ───────────────────────────────────────────────────────────
 
@@ -2753,6 +2770,8 @@ class JarvisLive:
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self._reconnect_event = asyncio.Event()
+        self._session_ready = asyncio.Event()
+        self._keep_task(asyncio.create_task(self._process_text_commands()))
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -2895,7 +2914,7 @@ class JarvisLive:
                             self.ui.write_log(
                                 "SYS: Wake word could not start — listening normally instead. "
                                 "Turn WAKE WORD off and on in CONTROLS to set it up again.")
-                    if self._wake_enabled and wake_ok and (first_connect or not self._awake):
+                    if self._wake_enabled and wake_ok and (first_connect or not self._awake) and self._text_commands.empty():
                         self._awake = False
                         self.ui.set_state("SLEEPING")
                         self.ui.write_log("SYS: Nova online — sleeping. Say 'Hey Nova' or 'Nova' to wake me.")
@@ -2945,6 +2964,9 @@ class JarvisLive:
                     # nothing is how a working assistant gets reported broken.
                     if self._engine is not None:
                         tg.create_task(self._engine.warmup())
+
+                    # Publish readiness after queues and session workers exist.
+                    self._session_ready.set()
 
                     # Morning briefing — fires once per process launch (if enabled).
                     # Skipped in wake-word mode: it comes up asleep, and a briefing
@@ -3073,6 +3095,7 @@ class JarvisLive:
                 else:
                     self._conn_backoff = 3
             finally:
+                self._session_ready.clear()
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:

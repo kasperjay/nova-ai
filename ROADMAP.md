@@ -2,6 +2,8 @@
 
 ## Implemented and verified locally
 
+- Desktop and phone messages wake Nova and queue through cloud reconnects; six automated regression checks cover readiness, ordering, and delivery errors.
+
 - Nova branding in desktop panels, notifications, and the phone dashboard.
 - Offline Nova / Hey Nova wake detection, with local capture independent of cloud-session reconnects and recovery after device/capture interruptions.
 - All 30 documented Gemini voice choices, descriptions, and a browser audition link.

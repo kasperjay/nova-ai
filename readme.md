@@ -1,3 +1,7 @@
+## Sending messages while Nova is asleep
+
+Typing a message in the desktop app or phone dashboard wakes Nova automatically. If the conversation is reconnecting, the message remains queued until the session is ready, in submission order. A visible status explains when a message is queued. If delivery fails after sending starts, Nova reports the uncertainty rather than automatically repeating a potentially actionable command. The queue is held in memory and does not survive an app restart.
+
 # Nova local customizations
 
 This copy of Mark LVII runs as Nova. Source repository: https://github.com/kasperjay/nova-ai. The original upstream documentation follows below.
